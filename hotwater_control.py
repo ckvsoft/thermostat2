@@ -136,7 +136,35 @@ class HotWaterControl:
 
     # ------------------------------------------------------------------ polling
 
+    def _sync_relay_state(self):
+        """Startup sync: adopt the relay's ACTUAL state.
+
+        Without this, a fresh process believes heater_state == "off" while
+        the plug may still be physically ON (e.g. the old process switched
+        it on right before the restart). The controller then never sends
+        an OFF command ("decision == heater_state -> return") and the
+        heater stays on indefinitely -> boiler overheats.
+        Seen 2026-12-13: plug ran ~5 h past the target temp."""
+        if not self.shelly_ip:
+            return
+        url = f"http://{self.shelly_ip}/relay/{self.shelly_relay}"
+        try:
+            with urllib.request.urlopen(url, timeout=self.http_timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            is_on = bool(data.get("ison"))
+            with self._lock:
+                self.heater_state = "on" if is_on else "off"
+                self.last_state_change = time.time()
+        except Exception as e:
+            # Plug unreachable: assume "off" so a stale "on" belief can
+            # never block a future OFF decision. No command sent.
+            with self._lock:
+                self.heater_state = "off"
+            self._set_error(f"relay sync failed: {e}")
+
     def _poll_loop(self):
+        # Adopt the relay's real state BEFORE any decision can fire.
+        self._sync_relay_state()
         while not self._stop.is_set():
             try:
                 self.poll()
