@@ -114,6 +114,13 @@ class HotWaterControl:
         # calls: one reusable thread instead of a fresh one per switch, so
         # a slow/unreachable plug can not pile up threads.
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="shelly")
+        # Generation of the most recent switch attempt: a failed attempt
+        # only rolls back if no newer decision has superseded it.
+        self._switch_generation = 0
+        # After a failed switch, suppress further attempts until this
+        # time (re-evaluated on the next temperature update) so an
+        # unreachable plug cannot pile up queued calls.
+        self._next_switch_retry_after = 0.0
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -121,6 +128,8 @@ class HotWaterControl:
         if not self.enabled or self._thread is not None:
             return
         self._stop.clear()
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="shelly")
         self._thread = threading.Thread(
             target=self._poll_loop, daemon=True, name="hotwater-poll"
         )
@@ -132,7 +141,9 @@ class HotWaterControl:
             self._thread.join(timeout=5)
             self._thread = None
         # let an in-flight Shelly switch finish, then release the worker
-        self._executor.shutdown(wait=True)
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
 
     # ------------------------------------------------------------------ polling
 
@@ -348,37 +359,81 @@ class HotWaterControl:
 
     def _apply(self, decision, reason, force=False):
         now = time.time()
-        # Minimum on/off guards protect the heating element from
-        # short-cycling relay chatter. A manual override bypasses them.
-        if decision == self.heater_state:
-            return self.heater_state
-        if not force:
-            if decision == "on" and (now - self.last_state_change) < self.min_off_seconds:
+        with self._lock:
+            # Minimum on/off guards protect the heating element from
+            # short-cycling relay chatter. A manual override bypasses them.
+            if decision == self.heater_state:
                 return self.heater_state
-            if decision == "off" and (now - self.last_state_change) < self.min_on_seconds:
-                return self.heater_state
+            if not force:
+                if decision == "on" and (now - self.last_state_change) < self.min_off_seconds:
+                    return self.heater_state
+                if decision == "off" and (now - self.last_state_change) < self.min_on_seconds:
+                    return self.heater_state
+                # Cooldown after a failed switch attempt: keep the old
+                # state, the decision is re-evaluated on the next
+                # temperature update instead of queueing a new Shelly
+                # call on every update while the plug is unreachable.
+                if now < self._next_switch_retry_after:
+                    return self.heater_state
 
-        self.last_state_change = now
-        self.heater_state = decision
-        self.last_decision = reason
+            prev_state = self.heater_state
+            prev_change = self.last_state_change
+            self._switch_generation += 1
+            generation = self._switch_generation
+            self.last_state_change = now
+            self.heater_state = decision
+            self.last_decision = reason
+            self._next_switch_retry_after = 0.0
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="shelly")
+            executor = self._executor
         # Run the (potentially slow, up to http_timeout seconds) Shelly
         # HTTP call on the single worker thread so we never block the Kivy
-        # UI thread that usually calls update_water_temp().
-        self._executor.submit(self._switch_shelly, decision)
+        # UI thread that usually calls update_water_temp(). The state
+        # above is optimistic; _switch_shelly rolls it back on failure
+        # so the next update retries instead of believing a switch that
+        # never happened (a failed OFF would leave the heater on).
+        executor.submit(self._switch_shelly, decision, prev_state, prev_change, generation)
         self._notify_ui()
-        return self.heater_state
+        return decision
 
-    def _switch_shelly(self, action):
+    def _switch_shelly(self, action, prev_state=None, prev_change=None, generation=None):
         if not self.shelly_ip:
-            self._set_error("no shelly_ip configured")
+            err = "no shelly_ip configured"
+            self._set_error(err)
+            self._rollback_switch(action, prev_state, prev_change, generation, err)
             return
         url = f"http://{self.shelly_ip}/relay/{self.shelly_relay}?turn={action}"
         try:
             with urllib.request.urlopen(url, timeout=self.http_timeout) as resp:
-                resp.read()
+                body = resp.read().decode("utf-8", "replace")
+            # If the plug reports its state, verify it matches the command.
+            try:
+                reported = json.loads(body).get("ison") if body else None
+            except ValueError:
+                reported = None
+            if reported is not None and bool(reported) != (action == "on"):
+                raise RuntimeError(f"shelly reported ison={reported} after turn={action}")
             self._set_error(None)
         except Exception as e:
-            self._set_error(f"shelly {action} failed: {e}")
+            err = f"shelly {action} failed: {e}"
+            self._set_error(err)
+            self._rollback_switch(action, prev_state, prev_change, generation, err)
+
+    def _rollback_switch(self, action, prev_state, prev_change, generation, err):
+        """Undo the optimistic state update of a failed switch attempt."""
+        if prev_state is None:
+            return
+        with self._lock:
+            if self.heater_state != action:
+                return  # a newer decision has superseded this attempt
+            if generation is not None and generation != self._switch_generation:
+                return
+            self.heater_state = prev_state
+            self.last_state_change = prev_change if prev_change is not None else 0.0
+            self.last_decision = f"switch to {action} failed: {err}"
+            self._next_switch_retry_after = time.time() + 60.0
+        self._notify_ui()
 
     def _set_error(self, err):
         with self._lock:
@@ -411,10 +466,10 @@ class HotWaterControl:
                 "cheap_hours_today": sorted(self._cheap_set) if self.cheap_hours > 0 else [],
                 "avg_today": self.avg_today,
                 "avg_tomorrow": self.avg_tomorrow,
-                "prices_today": self.prices_today,
-                "prices_tomorrow": self.prices_tomorrow,
-                "colors_today": self.colors_today,
-                "colors_tomorrow": self.colors_tomorrow,
+                "prices_today": dict(self.prices_today or {}),
+                "prices_tomorrow": dict(self.prices_tomorrow or {}),
+                "colors_today": dict(self.colors_today or {}),
+                "colors_tomorrow": dict(self.colors_tomorrow or {}),
                 "hard_cap": self.hard_cap,
                 "market": self.market,
                 "timestamp": self.timestamp,

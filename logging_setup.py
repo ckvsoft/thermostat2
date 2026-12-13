@@ -11,10 +11,15 @@ the logging code stays decoupled from the transport.
 
 import datetime
 import os
+import threading
 
 MSG_TYPE_SET = "set"
 
 LOG_FILE_NAME = "thermostat.log"
+# Rotate the file channel by size (thermostat.log, .1, .2, .3) so the
+# log can never grow without bound like it did before (1.6 GB by Dec 2026).
+LOG_MAX_BYTES = 5 * 1024 * 1024
+LOG_BACKUP_COUNT = 3
 LOG_ALWAYS_TIMESTAMP = True
 
 LOG_LEVEL_DEBUG = 1
@@ -41,11 +46,47 @@ class Logger(object):
         self._log_topic = log_topic
         self.file = None
         self.level = LOG_LEVELS.get(level_name, LOG_LEVEL_NONE)
+        self._log_file_name = log_file_name
+        self._file_lock = threading.Lock()
 
         if channel == "file":
-            # line-buffered so a crash never loses more than the current
-            # line (the OS still batches the actual disk writes)
-            self.file = open(log_file_name, "a", buffering=1, encoding="utf-8")
+            self._open_log_file()
+
+    def _open_log_file(self):
+        # line-buffered so a crash never loses more than the current
+        # line (the OS still batches the actual disk writes)
+        self.file = open(self._log_file_name, "a", buffering=1, encoding="utf-8")
+
+    def _rotate_log_file(self):
+        # Caller must hold _file_lock. Shifts .1 -> .2 -> .3, current -> .1.
+        try:
+            self.file.flush()
+            self.file.close()
+        except Exception:
+            pass
+        self.file = None
+        try:
+            for i in range(LOG_BACKUP_COUNT - 1, 0, -1):
+                src = f"{self._log_file_name}.{i}"
+                if os.path.exists(src):
+                    os.replace(src, f"{self._log_file_name}.{i + 1}")
+            if os.path.exists(self._log_file_name):
+                os.replace(self._log_file_name, self._log_file_name + ".1")
+        except Exception:
+            pass
+        self._open_log_file()
+
+    def _write_file(self, text):
+        with self._file_lock:
+            if self.file is None:
+                return
+            try:
+                if os.fstat(self.file.fileno()).st_size >= LOG_MAX_BYTES:
+                    self._rotate_log_file()
+            except Exception:
+                pass
+            if self.file is not None:
+                self.file.write(text)
 
     @staticmethod
     def _ts():
@@ -69,8 +110,8 @@ class Logger(object):
             print(ts + label + "/" + child_device + "/" + msg_type + "/" + msg_subtype + ": " + msg)
 
         elif self.channel == "file" and self.file is not None:
-            self.file.write(self._ts() + label + "/" + child_device + "/" +
-                            msg_type + "/" + msg_subtype + ": " + msg + "\n")
+            self._write_file(self._ts() + label + "/" + child_device + "/" +
+                             msg_type + "/" + msg_subtype + ": " + msg + "\n")
 
         elif self.channel == "mqtt" and self._publish is not None:
             ts = self._ts() if (LOG_ALWAYS_TIMESTAMP or timestamp) else ""
@@ -78,18 +119,20 @@ class Logger(object):
             self._publish(topic, ts + msg)
 
     def flush(self):
-        if self.file is not None:
-            try:
-                self.file.flush()
-                os.fsync(self.file.fileno())
-            except Exception:
-                pass
+        with self._file_lock:
+            if self.file is not None:
+                try:
+                    self.file.flush()
+                    os.fsync(self.file.fileno())
+                except Exception:
+                    pass
 
     def close(self):
-        if self.file is not None:
-            try:
-                self.flush()
-                self.file.close()
-            except Exception:
-                pass
-            self.file = None
+        with self._file_lock:
+            if self.file is not None:
+                try:
+                    self.file.flush()
+                    self.file.close()
+                except Exception:
+                    pass
+                self.file = None
