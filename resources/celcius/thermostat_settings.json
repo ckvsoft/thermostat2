@@ -49,6 +49,22 @@
         "enabled": 1,
         "name": "DaikinWZ"
     },
+    "hotwater_control": {
+        "enabled": 1,
+        "seuss_url": "http://10.1.1.93:5000",
+        "poll_interval_seconds": 300,
+        "min_temp": 45.0,
+        "target_temp": 64.0,
+        "hysteresis": 3.0,
+        "shelly_ip": "10.1.1.126",
+        "shelly_relay": 0,
+        "min_on_seconds": 600,
+        "min_off_seconds": 900,
+        "http_timeout": 8,
+        "force_start_hour": 9,
+        "force_end_hour": 18,
+        "cheap_hours": 10
+    },
     "weather": {
         "appkey": "your_api_key",
         "forecastRefreshInterval": 60,
