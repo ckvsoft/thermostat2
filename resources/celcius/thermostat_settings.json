@@ -63,7 +63,7 @@
         "http_timeout": 8,
         "force_start_hour": 9,
         "force_end_hour": 18,
-        "cheap_hours": 10
+        "cheap_hours": 24
     },
     "weather": {
         "appkey": "your_api_key",
