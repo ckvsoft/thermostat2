@@ -307,9 +307,16 @@ class HotWaterControl:
         """Effective 'cheap power' flag for the heater decision.
         Caller must hold self._lock. With cheap_hours > 0 the locally
         selected cheapest hours decide, otherwise the SEUSS
-        in_cheap_block flag. Stale/offline data is never 'cheap'."""
+        in_cheap_block flag. Stale/offline data is never 'cheap'.
+
+        Exception (owner, 14.12.2026): cheap_hours >= 24 is round-the-
+        clock heating by design - SEUSS data is irrelevant then, so
+        always cheap regardless of reachability, date or price set.
+        An SEUSS outage must not stop hot water in 24h mode."""
         if self.cheap_hours <= 0:
             return self.in_cheap_block
+        if self.cheap_hours >= 24:
+            return True
         if not self.seuss_reachable:
             return False
         if self._prices_date != time.strftime("%Y-%m-%d"):
