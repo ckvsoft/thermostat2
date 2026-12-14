@@ -126,6 +126,12 @@ class HotWaterControl:
         # through to the target even when the cheap window ends; a
         # cheap-started run stops when its cheap window ends (by design).
         self._run_was_force = False
+        # False from process start until the target is reached once:
+        # after a restart the heating run is resumed (when cheap)
+        # until the target, instead of waiting for a fresh drop below
+        # target-hysteresis. The hysteresis restart gate only applies
+        # after the target was reached in this process (owner, 14.12.).
+        self._target_reached_since_start = False
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -364,15 +370,21 @@ class HotWaterControl:
         in the force window) goes through to the target regardless
         of the cheap flag.
         """
-        if temp >= self.target_temp:
-            return "off", "water reached target temp"
         with self._lock:
+            if temp >= self.target_temp:
+                self._target_reached_since_start = True
             heating_up = self.heater_state == "on"
             run_was_force = self._run_was_force
-        if heating_up:
+            target_reached = self._target_reached_since_start
+        if temp >= self.target_temp:
+            return "off", "water reached target temp"
+        if heating_up or not target_reached:
+            # Heating up (or resumed after restart before the target
+            # was ever reached in this process): go to the target.
             if cheap or run_was_force:
                 return "on", "heating up to target temp"
-            return "off", "cheap window ended"
+            if heating_up:
+                return "off", "cheap window ended"
         if temp < self.min_temp:
             hour = time.localtime().tm_hour
             if self._in_force_window(hour):
