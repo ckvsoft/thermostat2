@@ -339,9 +339,29 @@ class HotWaterControl:
         return "on", "manual override active"
 
     def _decide(self, temp, cheap):
-        """Pure decision function -> ('on' | 'off', reason string)."""
+        """Decision -> ('on' | 'off', reason string).
+
+        Hysteresis is a state machine (owner, 14.12.2026), not a pure
+        threshold: once a heating run has started (cheap block below
+        target-hysteresis, or below min_temp inside the force window)
+        it runs through until the target is reached. The hysteresis
+        lower bound only gates the *restart* after the target was
+        reached. Without the latch the run aborted as soon as the
+        temperature crossed target-hysteresis on its way up, so the
+        water hovered at that threshold (~61C) and never reached the
+        target - on/off cycling instead of heating to setpoint.
+
+        The cheap flag gates the *start* of a run (so this also works
+        with real price control, not just cheap_hours=24), but a run
+        already in progress is finished to the target even if the
+        cheap window ends mid-run.
+        """
         if temp >= self.target_temp:
             return "off", "water reached target temp"
+        with self._lock:
+            heating_up = self.heater_state == "on"
+        if heating_up:
+            return "on", "heating up to target temp"
         if temp < self.min_temp:
             hour = time.localtime().tm_hour
             if self._in_force_window(hour):
