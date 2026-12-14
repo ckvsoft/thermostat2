@@ -121,6 +121,11 @@ class HotWaterControl:
         # time (re-evaluated on the next temperature update) so an
         # unreachable plug cannot pile up queued calls.
         self._next_switch_retry_after = 0.0
+        # True while the current heating run was started by the force
+        # rule (below min_temp in the force window). Such a run goes
+        # through to the target even when the cheap window ends; a
+        # cheap-started run stops when its cheap window ends (by design).
+        self._run_was_force = False
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -352,16 +357,22 @@ class HotWaterControl:
         target - on/off cycling instead of heating to setpoint.
 
         The cheap flag gates the *start* of a run (so this also works
-        with real price control, not just cheap_hours=24), but a run
-        already in progress is finished to the target even if the
-        cheap window ends mid-run.
+        with real price control, not just cheap_hours=24). A cheap-
+        started run that is still heating up stops when its cheap
+        window ends - that OFF is by design and is not the flutter
+        this latch fixes. Only a force-started run (below min_temp
+        in the force window) goes through to the target regardless
+        of the cheap flag.
         """
         if temp >= self.target_temp:
             return "off", "water reached target temp"
         with self._lock:
             heating_up = self.heater_state == "on"
+            run_was_force = self._run_was_force
         if heating_up:
-            return "on", "heating up to target temp"
+            if cheap or run_was_force:
+                return "on", "heating up to target temp"
+            return "off", "cheap window ended"
         if temp < self.min_temp:
             hour = time.localtime().tm_hour
             if self._in_force_window(hour):
@@ -398,11 +409,13 @@ class HotWaterControl:
 
             prev_state = self.heater_state
             prev_change = self.last_state_change
+            prev_force = self._run_was_force
             self._switch_generation += 1
             generation = self._switch_generation
             self.last_state_change = now
             self.heater_state = decision
             self.last_decision = reason
+            self._run_was_force = decision == "on" and reason == "water below min temp (force window)"
             self._next_switch_retry_after = 0.0
             if self._executor is None:
                 self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="shelly")
@@ -413,15 +426,15 @@ class HotWaterControl:
         # above is optimistic; _switch_shelly rolls it back on failure
         # so the next update retries instead of believing a switch that
         # never happened (a failed OFF would leave the heater on).
-        executor.submit(self._switch_shelly, decision, prev_state, prev_change, generation)
+        executor.submit(self._switch_shelly, decision, prev_state, prev_change, generation, prev_force)
         self._notify_ui()
         return decision
 
-    def _switch_shelly(self, action, prev_state=None, prev_change=None, generation=None):
+    def _switch_shelly(self, action, prev_state=None, prev_change=None, generation=None, prev_force=None):
         if not self.shelly_ip:
             err = "no shelly_ip configured"
             self._set_error(err)
-            self._rollback_switch(action, prev_state, prev_change, generation, err)
+            self._rollback_switch(action, prev_state, prev_change, generation, err, prev_force)
             return
         url = f"http://{self.shelly_ip}/relay/{self.shelly_relay}?turn={action}"
         try:
@@ -438,9 +451,9 @@ class HotWaterControl:
         except Exception as e:
             err = f"shelly {action} failed: {e}"
             self._set_error(err)
-            self._rollback_switch(action, prev_state, prev_change, generation, err)
+            self._rollback_switch(action, prev_state, prev_change, generation, err, prev_force)
 
-    def _rollback_switch(self, action, prev_state, prev_change, generation, err):
+    def _rollback_switch(self, action, prev_state, prev_change, generation, err, prev_force=None):
         """Undo the optimistic state update of a failed switch attempt."""
         if prev_state is None:
             return
@@ -451,6 +464,8 @@ class HotWaterControl:
                 return
             self.heater_state = prev_state
             self.last_state_change = prev_change if prev_change is not None else 0.0
+            if prev_force is not None:
+                self._run_was_force = prev_force
             self.last_decision = f"switch to {action} failed: {err}"
             self._next_switch_retry_after = time.time() + 60.0
         self._notify_ui()
