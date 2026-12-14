@@ -176,7 +176,11 @@ class HotWaterControl:
             is_on = bool(data.get("ison"))
             with self._lock:
                 self.heater_state = "on" if is_on else "off"
-                self.last_state_change = time.time()
+                # Adopting OFF: the actual last switch time is unknown,
+                # so do not let min_off block the first (resume) start
+                # for a full min_off after every restart. Adopting ON
+                # keeps now as a conservative min_on start.
+                self.last_state_change = time.time() if is_on else 0.0
         except Exception as e:
             # Plug unreachable: assume "off" so a stale "on" belief can
             # never block a future OFF decision. No command sent.
